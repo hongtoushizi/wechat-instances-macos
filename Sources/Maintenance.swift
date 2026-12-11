@@ -25,14 +25,33 @@ struct OperationRecord: Codable {
 func displayDate(_ date: Date) -> String {
     let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss"; return f.string(from: date)
 }
+struct MaintenanceVersion {
+    let version: String?
+    let build: String?
+
+    init(_ app: URL) {
+        let info = plist(app)
+        version = info["CFBundleShortVersionString"] as? String
+        build = info["CFBundleVersion"] as? String
+    }
+
+    var label: String {
+        guard let version else { return "未知" }
+        if let build { return "\(version)（构建 \(build)）" }
+        return version
+    }
+
+    func compare(to other: Self) -> ComparisonResult? {
+        guard let version, let otherVersion = other.version else { return nil }
+        let order = version.compare(otherVersion, options: .numeric)
+        if order != .orderedSame { return order }
+        guard let build, let otherBuild = other.build else { return nil }
+        return build.compare(otherBuild, options: .numeric)
+    }
+}
+
 func requiresUpdate(installed: URL, source: URL) -> Bool {
-    let a = plist(installed), b = plist(source)
-    guard let old = a["CFBundleShortVersionString"] as? String, let new = b["CFBundleShortVersionString"] as? String else { return false }
-    let order = old.compare(new, options: .numeric)
-    if order == .orderedAscending { return true }
-    if order == .orderedDescending { return false }
-    guard let oldBuild = a["CFBundleVersion"] as? String, let newBuild = b["CFBundleVersion"] as? String else { return false }
-    return oldBuild.compare(newBuild, options: .numeric) == .orderedAscending
+    MaintenanceVersion(installed).compare(to: MaintenanceVersion(source)) == .orderedAscending
 }
 private let logQueue = DispatchQueue(label: "local.yuan.wechat.operation-log")
 extension Store {
@@ -138,13 +157,14 @@ extension Store {
         try? fm.removeItem(at: journal)
         if backedUp { record("保留应用备份", status: "成功", detail: "\(entry.name) · \(folder.path)") }
     }
-    func restore(_ backup: Backup, for entry: Instance, progress: (String) -> Void, testFailCommit: Bool = false) throws {
+    func restore(_ backup: Backup, for entry: Instance, progress: (String) -> Void, testFailCommit: Bool = false, approval: MaintenanceApproval? = nil) throws {
         try withLock {
             try validate(entry)
             guard entry.managed, (try records()).contains(where: { $0.id == entry.id && $0.path == entry.path }),
                   backup.entry.id == entry.id, backup.entry.path == entry.path else { throw ManagerError("备份与登记的分身不匹配。") }
             guard running(entry.path).isEmpty else { throw ManagerError("请先正常退出“\(entry.name)”再回退。") }
             let app = try backupURL(backup)
+            try approval?.validate(store: self, source: app)
             progress("检查所选备份")
             try verify(app, id: entry.id)
             let stage = URL(fileURLWithPath: entry.path).deletingLastPathComponent().appendingPathComponent(".wechat-stage-" + UUID().uuidString + ".app")
@@ -153,12 +173,14 @@ extension Store {
             try checkSpace(copying: app, to: stage.deletingLastPathComponent())
             progress("准备恢复应用")
             _ = try requireCommand("/usr/bin/ditto", [app.path, stage.path], timeout: 180)
-            try verify(stage, id: entry.id)
+            if let approval { try approval.validateCopy(store: self, stage: stage, originalID: entry.id) }
+            else { try verify(stage, id: entry.id) }
             guard running(entry.path).isEmpty else { throw ManagerError("分身已被打开，请退出后重试。") }
             try validate(entry)
             var entries = try records()
             guard let i = entries.firstIndex(where: { $0.id == entry.id && $0.path == entry.path }) else { throw ManagerError("找不到分身登记。") }
             entries[i] = backup.entry
+            try approval?.validateDestination(store: self)
             progress("恢复备份并保留当前应用")
             try commit(stage: stage, entry: backup.entry, entries: entries, testFailCommit: testFailCommit)
         }

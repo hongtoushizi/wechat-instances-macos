@@ -42,7 +42,7 @@ extension Store {
             return entry
         }
     }
-    func batchMaintain(_ targets: [Instance], progress: (String) -> Void, fixture: Bool = false, isRunning: ((Instance) -> Bool)? = nil) -> [BatchResult] {
+    func batchMaintain(_ targets: [Instance], progress: (String) -> Void, fixture: Bool = false, isRunning: ((Instance) -> Bool)? = nil, approvals: [String: MaintenanceApproval] = [:]) -> [BatchResult] {
         var seen = Set<String>()
         return targets.map { entry in
             let result: BatchResult
@@ -55,7 +55,7 @@ extension Store {
             } else {
                 do {
                     progress("处理“\(entry.name)”")
-                    _ = try install(name: entry.name, existing: entry, icon: nil, progress: progress, fixture: fixture)
+                    _ = try install(name: entry.name, existing: entry, icon: nil, progress: progress, fixture: fixture, approval: approvals[entry.id])
                     result = BatchResult(name: entry.name, status: "成功", detail: "已重建应用，聊天数据保留")
                 } catch { result = BatchResult(name: entry.name, status: "失败", detail: error.localizedDescription) }
             }
@@ -114,23 +114,55 @@ extension Controller {
         guard !candidates.isEmpty else { message("暂无可维护的分身", "请先创建分身，或导入已有分身。"); return }
         let choices = NSStackView(); choices.orientation = .vertical; choices.alignment = .leading; choices.spacing = 10
         var checks: [NSButton] = []
+        let targetVersion = MaintenanceVersion(store.source)
         for e in candidates {
             let running = !store.running(e.path).isEmpty
-            let box = NSButton(checkboxWithTitle: "\(e.name) · \(running ? "运行中，将跳过" : state(e))", target: nil, action: nil)
-            box.state = !running && (requiresUpdate(installed: URL(fileURLWithPath: e.path), source: store.source) || healthResults[e.id]?.code == "signature" || healthResults[e.id]?.code == "missing") ? .on : .off
+            let current = MaintenanceVersion(URL(fileURLWithPath: e.path))
+            let order = current.compare(to: targetVersion)
+            let versionNote = order == .orderedDescending ? "，将降级" : ""
+            let box = NSButton(checkboxWithTitle: "\(e.name) · \(current.label)\(versionNote) · \(running ? "运行中，将跳过" : state(e))", target: nil, action: nil)
+            box.state = !running && order != .orderedDescending && (order == .orderedAscending || healthResults[e.id]?.code == "signature" || healthResults[e.id]?.code == "missing") ? .on : .off
             box.isEnabled = !running; choices.addArrangedSubview(box); checks.append(box)
         }
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 430, height: min(260, CGFloat(candidates.count * 34 + 18))))
         scroll.hasVerticalScroller = true; scroll.documentView = choices
         choices.frame = NSRect(x: 10, y: 0, width: 410, height: CGFloat(candidates.count * 34 + 10))
         let dialog = NSAlert(); dialog.messageText = "批量更新 / 修复"
-        dialog.informativeText = "勾选需要维护的分身，使用本机官方微信 \(appVersion(store.source)) 重建。\n逐个保留备份；运行中的分身跳过；一个失败不会中断其余项。\n标识异常需使用单独的“恢复分身身份”入口。"
-        dialog.accessoryView = scroll; dialog.addButton(withTitle: "取消"); dialog.addButton(withTitle: "维护所选")
+        dialog.informativeText = "勾选需要维护的分身，目标为本机官方微信 \(targetVersion.label)。\n逐个保留备份；运行中的分身跳过；一个失败不会中断其余项。\n标识异常需使用单独的“恢复分身身份”入口。"
+        dialog.accessoryView = scroll; dialog.addButton(withTitle: "取消"); dialog.addButton(withTitle: "预览所选…")
         guard dialog.runModal() == .alertSecondButtonReturn else { return }
         let targets = zip(candidates, checks).filter { $0.1.state == .on }.map { $0.0 }
         guard !targets.isEmpty else { message("尚未选择分身", "请勾选需要更新或修复的分身。"); return }
+        perform("计算批量预览", onSuccess: { (result: (summary: String, approvals: [String: MaintenanceApproval])) in
+            guard self.confirm("维护 \(targets.count) 个分身？", result.summary, button: "维护所选") else { return }
+            self.performBatchMaintenance(targets, approvals: result.approvals)
+        }, describe: { $0.summary }) { progress in
+            progress("估算单个分身的复制空间")
+            guard self.store.fm.fileExists(atPath: self.store.source.path) else {
+                throw ManagerError("找不到本机官方微信。请确认已安装到 /Applications/WeChat.app。")
+            }
+            let approvals = try Dictionary(uniqueKeysWithValues: targets.map { entry in
+                (entry.id, try MaintenanceApproval(store: self.store, source: self.store.source, entry: entry))
+            })
+            let freshTarget = MaintenanceVersion(self.store.source)
+            let required = try self.store.copySpaceRequired(for: self.store.source)
+            let downgrades = targets.filter { MaintenanceVersion(URL(fileURLWithPath: $0.path)).compare(to: freshTarget) == .orderedDescending }
+            var lines = [
+                "目标微信 \(freshTarget.label)。",
+                "单个分身预计至少需要 \(readableBytes(required))。逐个检查可用空间，生成的备份会占用空间。",
+                "替换前保留现有应用备份，运行中的分身会跳过。"
+            ]
+            if !downgrades.isEmpty {
+                lines.append("\(downgrades.count) 个所选分身会降级。旧版可能无法使用较新版本写入的数据。")
+            }
+            for approval in approvals.values { try approval.validate(store: self.store, source: self.store.source) }
+            return (summary: lines.joined(separator: "\n\n"), approvals: approvals)
+        }
+    }
+
+    private func performBatchMaintenance(_ targets: [Instance], approvals: [String: MaintenanceApproval]) {
         perform("批量维护") { progress in
-            let results = self.store.batchMaintain(targets, progress: progress)
+            let results = self.store.batchMaintain(targets, progress: progress, approvals: approvals)
             let text = results.map { "[\($0.status)] \($0.name)\n\($0.detail)" }.joined(separator: "\n\n")
             DispatchQueue.main.async { self.message("批量维护结果", text) }
             return "批量维护完成 · 成功 \(results.filter { $0.status == "成功" }.count) · 失败 \(results.filter { $0.status == "失败" }.count) · 跳过 \(results.filter { $0.status == "跳过" }.count)"

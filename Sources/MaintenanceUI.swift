@@ -25,10 +25,11 @@ extension Controller {
     }
     @objc func recoverIdentityClick() {
         guard !busy, let entry = selected else { return }
-        guard confirm("恢复“\(entry.name)”的分身身份？", "将使用登记的应用标识重建此分身。当前应用会保留备份，原有分身数据目录不变。\n请先退出此应用；不会清理聊天记录。", button: "恢复身份") else { return }
-        perform("恢复分身身份") { progress in
-            _ = try self.store.install(name: entry.name, existing: entry, icon: nil, progress: progress, restoreIdentity: true)
-            return "“\(entry.name)”身份已恢复 · 请检查后再启动"
+        previewMaintenance(entry: entry, source: store.source, action: "恢复身份", effect: "使用本机官方微信和登记的应用标识重建，保留原有分身数据目录。") { approval in
+            self.perform("恢复分身身份") { progress in
+                _ = try self.store.install(name: entry.name, existing: entry, icon: nil, progress: progress, restoreIdentity: true, approval: approval)
+                return "“\(entry.name)”身份已恢复 · 请检查后再启动"
+            }
         }
     }
     @objc func backupsClick() {
@@ -47,15 +48,17 @@ extension Controller {
             if result == .alertThirdButtonReturn { NSWorkspace.shared.open(store.backupsRoot); return }
             guard result == .alertSecondButtonReturn else { return }
             let backup = backups[picker.indexOfSelectedItem]
-            guard confirm("恢复到 \(backup.version)？", "请先退出“\(entry.name)”。当前应用会另存备份，聊天数据不变。\n若旧版本无法使用现有数据，请从备份恢复当前版本。", button: "恢复应用") else { return }
-            perform("恢复应用备份") { progress in
-                try self.store.restore(backup, for: entry, progress: progress)
-                return "已恢复应用版本 \(backup.version) · 聊天数据未回退"
+            let backupApp = try store.backupURL(backup)
+            previewMaintenance(entry: entry, source: backupApp, action: "恢复应用", effect: "恢复所选备份的应用和名称图标，聊天数据保持现状。") { approval in
+                self.perform("恢复应用备份") { progress in
+                    try self.store.restore(backup, for: entry, progress: progress, approval: approval)
+                    return "已恢复应用版本 \(backup.version) · 聊天数据未回退"
+                }
             }
         } catch { message("无法读取备份", error.localizedDescription) }
     }
     func diagnosticText() -> String {
-        var lines = ["微信分身管理器 1.10", "本机官方微信：\(appVersion(store.source))", "已发现分身：\(entries.count)", ""]
+        var lines = ["微信分身管理器 \(appVersion(Bundle.main.bundleURL))", "本机官方微信：\(appVersion(store.source))", "已发现分身：\(entries.count)", ""]
         for e in entries {
             lines.append("\(e.name) · \(appVersion(URL(fileURLWithPath: e.path))) · \(state(e))")
             if let h = healthResults[e.id] { lines.append("检查时间：\(displayDate(h.checked)) · \(h.detail)") }

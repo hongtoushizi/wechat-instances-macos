@@ -27,12 +27,19 @@ extension Store {
         guard let first = output.split(whereSeparator: { $0.isWhitespace }).first, let blocks = Int64(first), blocks >= 0, blocks < Int64.max / 2048 else { throw ManagerError("无法估算应用大小，未开始复制。") }
         return blocks * 1024
     }
-    func checkSpace(copying app: URL, to parent: URL) throws {
+    func copySpaceRequired(for app: URL) throws -> Int64 {
         let size = try diskBytes(app)
-        let required = size + size / 4 + 256 * 1024 * 1024
+        return size + size / 4 + 256 * 1024 * 1024
+    }
+    func availableSpace(at parent: URL) throws -> Int64 {
         let free: Int64
         if let override = spaceOverride { free = override }
         else { free = ((try fm.attributesOfFileSystem(forPath: parent.path)[.systemFreeSize]) as? NSNumber)?.int64Value ?? 0 }
+        return free
+    }
+    func checkSpace(copying app: URL, to parent: URL) throws {
+        let required = try copySpaceRequired(for: app)
+        let free = try availableSpace(at: parent)
         guard free >= required else { throw ManagerError("磁盘空间不足：预计需至少 \(readableBytes(required))，当前可用 \(readableBytes(free))。\n未开始复制或替换。请腾出空间，或在“备份管理”确认清理不需要的应用备份后再试。") }
     }
     func reorder(_ entry: Instance, offset: Int) throws {

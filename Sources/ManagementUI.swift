@@ -8,7 +8,8 @@ extension Controller {
          ("备份保留管理…", #selector(storageClick)), ("导出配置…", #selector(exportClick)),
          ("导入配置…", #selector(importConfigurationClick)), ("恢复管理配置快照…", #selector(registryRecoveryClick)),
          ("恢复中断操作…", #selector(recoveryClick)), ("安装管理器本地更新…", #selector(installManagerClick)),
-         ("查看管理器旧版备份", #selector(managerBackupsClick)), ("查看管理器升级结果…", #selector(upgradeResultClick))]
+         ("管理器旧版与图标缓存…", #selector(localStorageClick)), ("查看管理器升级结果…", #selector(upgradeResultClick)),
+         ("使用引导…", #selector(firstUseGuideClick))]
     }
     @objc func toggleAdvanced() { showAdvanced.toggle(); render() }
     func refreshBackupSummary() {

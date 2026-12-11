@@ -138,7 +138,7 @@ final class Store {
     func running(_ path: String) -> [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.standardizedFileURL.path == path }
     }
-    func install(name: String, existing: Instance?, icon: URL?, progress: (String) -> Void, testFailCommit: Bool = false, fixture: Bool = false, restoreIdentity: Bool = false, appearanceOnly: Bool = false) throws -> Instance {
+    func install(name: String, existing: Instance?, icon: URL?, progress: (String) -> Void, testFailCommit: Bool = false, fixture: Bool = false, restoreIdentity: Bool = false, appearanceOnly: Bool = false, approval: MaintenanceApproval? = nil) throws -> Instance {
         try withLock {
             let name = try validName(name)
             guard !appearanceOnly || (existing != nil && !restoreIdentity) else { throw ManagerError("外观修改只适用于已有且标识正常的分身。") }
@@ -155,6 +155,7 @@ final class Store {
             }
             guard running(entry.path).isEmpty else { throw ManagerError("请先正常退出“\(entry.name)”，再修改或修复。") }
             let source = appearanceOnly ? URL(fileURLWithPath: entry.path) : self.source
+            try approval?.validate(store: self, source: source)
             if appearanceOnly {
                 guard fm.fileExists(atPath: source.path) else { throw ManagerError("当前分身应用已缺失，请先更新 / 修复或关联已有应用，再修改外观。") }
                 progress("检查当前分身，保持微信版本")
@@ -176,6 +177,7 @@ final class Store {
             try checkSpace(copying: source, to: parent)
             progress(appearanceOnly ? "复制当前分身，仅修改名称与图标" : "复制微信，保留现有副本")
             _ = try requireCommand("/usr/bin/ditto", [source.path, stage.path], timeout: 180)
+            try approval?.validateCopy(store: self, stage: stage, originalID: "com.tencent.xinWeChat")
             var metadata = plist(stage)
             metadata["CFBundleIdentifier"] = id; metadata["CFBundleName"] = name; metadata["CFBundleDisplayName"] = name
             if !appearanceOnly { metadata["SUEnableAutomaticChecks"] = false; metadata["SUAutomaticallyUpdate"] = false }
@@ -215,6 +217,7 @@ final class Store {
             guard running(entry.path).isEmpty else { throw ManagerError("分身在操作过程中被打开，请退出后重试。") }
             try validate(entry, allowIdentityDrift: restoreIdentity)
             if restoreIdentity && plist(destination)["CFBundleIdentifier"] as? String != "com.tencent.xinWeChat" { throw ManagerError("应用标识在操作过程中变化，已保留原应用。") }
+            try approval?.validateDestination(store: self)
             progress("替换已验证的应用")
             if let index = entries.firstIndex(where: { $0.id == id }) { entries[index] = entry } else { entries.append(entry) }
             try commit(stage: stage, entry: entry, entries: entries, testFailCommit: testFailCommit)
@@ -402,7 +405,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         if upgradeQuitting { return .terminateNow }
         if busy { message("操作正在进行", "请等待文件操作完成后退出，避免中断更新。"); return .terminateCancel }; return .terminateNow
     }
-    @objc func about() { message("微信分身管理器 1.10", "你的本地微信分身管理工具。\n参考 nullbyte、winniesi、cfwy-ai 的功能，使用独立实现。") }
+    @objc func about() { message("微信分身管理器 \(appVersion(Bundle.main.bundleURL))", "你的本地微信分身管理工具。\n参考 nullbyte、winniesi、cfwy-ai 的功能，使用独立实现。") }
     @objc func help() {
         message("使用说明", "新建分身后，用不同的微信账号扫码登录。\n\n已有副本先点击“纳入管理”。更新、修复或修改外观前，请正常退出对应分身。管理器只替换应用，保持应用标识与数据目录不变。\n\n微信的后续版本可能影响兼容性。副本更新检查仅尽力关闭；出现标识异常时不会强行覆盖。\n\n本地重签改变了官方签名与安全属性。不包含防撤回或其他注入插件。")
     }
@@ -478,6 +481,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             detail.addArrangedSubview(label("把工作与生活分开", size: 26, weight: .semibold))
             section("从第一个分身开始", "创建一个独立的微信应用，为它取个容易辨认的名字，再登录另一个账号。")
             detail.addArrangedSubview(button("新建分身", symbol: "plus", action: #selector(createClick)))
+            detail.addArrangedSubview(button("使用引导…", symbol: "questionmark.circle", action: #selector(firstUseGuideClick)))
             section("已有双开？", "列表会显示 /Applications 中的 WeChat2 等已有副本。点击“纳入管理”后即可更新和维护。")
             return
         }
@@ -544,7 +548,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         a.addButton(withTitle: "取消"); a.addButton(withTitle: button)
         return a.runModal() == .alertSecondButtonReturn
     }
-    func perform(_ title: String, work: @escaping (@escaping (String) -> Void) throws -> String) {
+    func perform<Output>(_ title: String, onSuccess: ((Output) -> Void)? = nil, describe: @escaping (Output) -> String = { String(describing: $0) }, work: @escaping (@escaping (String) -> Void) throws -> Output) {
         guard !busy else { return }; busy = true; footer.stringValue = title; spinner.startAnimation(nil)
         taskFeedback = TaskFeedback(title: title)
         let taskToken = taskFeedback!.token
@@ -554,7 +558,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         store.record(title, status: "开始", detail: "开始执行")
         for b in globalButtons { b.isEnabled = false }; updateStatusMenu(); render()
         DispatchQueue.global(qos: .userInitiated).async {
-            let result: Result<String, Error> = Result { try work { stage in
+            let result: Result<Output, Error> = Result { try work { stage in
                 self.store.record(title, status: "进行", detail: stage)
                 DispatchQueue.main.async {
                     guard self.taskFeedback?.token == taskToken else { return }
@@ -566,12 +570,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                 self.busy = false; self.spinner.stopAnimation(nil); for b in self.globalButtons { b.isEnabled = true }; self.refresh()
                 if title.contains("修复") || title.contains("维护") || title.contains("备份") || title == "修改名称与图标" { self.refreshBackupSummary() }
                 switch result {
-                case .success(let text):
+                case .success(let value):
+                    let text = describe(value)
                     self.taskFeedback?.finish(success: true, text: text)
                     self.store.record(title, status: "成功", detail: text)
                     self.footer.stringValue = text
                     self.updateTaskFeedback()
                     self.recheckAfterOperation(title)
+                    onSuccess?(value)
                 case .failure(let error):
                     self.taskFeedback?.finish(success: false, text: error.localizedDescription)
                     self.store.record(title, status: "失败", detail: error.localizedDescription)
@@ -618,10 +624,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     @objc func createClick() { form(existing: nil) }
     @objc func editClick() { if let e = selected { form(existing: e) } }
     @objc func rebuildClick() {
-        guard let e = selected else { return }
-        if !store.running(e.path).isEmpty { message("请先退出分身", "请正常退出“\(e.name)”后再更新或修复。"); return }
-        guard confirm("更新或修复“\(e.name)”？", "将使用官方微信 \(appVersion(store.source)) 重建此应用，保留名称、图标、应用标识和聊天数据。", button: "更新 / 修复") else { return }
-        perform("准备修复") { progress in _ = try self.store.install(name: e.name, existing: e, icon: nil, progress: progress); return "“\(e.name)”已修复 · 聊天数据保留" }
+        guard !busy, let e = selected else { return }
+        previewMaintenance(entry: e, source: store.source, action: "更新 / 修复", effect: "使用本机官方微信重建，保留名称、图标、应用标识和聊天数据。") { approval in
+            self.perform("准备修复") { progress in
+                _ = try self.store.install(name: e.name, existing: e, icon: nil, progress: progress, approval: approval)
+                return "“\(e.name)”已修复 · 聊天数据保留"
+            }
+        }
     }
     @objc func adoptClick() {
         guard let e = selected else { return }
@@ -1044,6 +1053,71 @@ func runTests() throws {
     try fm.removeItem(at: appearanceApp)
     try mustFail("外观修改不能隐式重建缺失应用") { _ = try appearanceStore.install(name: "不能重建", existing: appearanceEntry, icon: nil, progress: { _ in }, fixture: true, appearanceOnly: true) }
     try check(try Data(contentsOf: sentinel) == Data("untouched".utf8), "外观版本保护不修改应用外数据")
+    let cleanupBase = base.resolvingSymlinksInPath().appendingPathComponent("CleanupTests")
+    let cleanupStore = try Store(base: cleanupBase, source: fixture)
+    let iconFolder = cleanupStore.support.appendingPathComponent("Icons")
+    try fm.createDirectory(at: iconFolder, withIntermediateDirectories: true)
+    let unreferenced = iconFolder.appendingPathComponent(UUID().uuidString + ".icns")
+    let referenced = iconFolder.appendingPathComponent(UUID().uuidString + ".icns")
+    for icon in [unreferenced, referenced] { try Data("icon fixture".utf8).write(to: icon) }
+    var iconEntry = active
+    iconEntry.icon = referenced.path
+    try cleanupStore.save([iconEntry])
+    try cleanupStore.save([])
+    try check(try cleanupStore.unusedIcons().map { $0.url.path } == [unreferenced.path], "图标清理保留历史快照引用")
+    let candidateIcon = try cleanupStore.unusedIcons()[0]
+    iconEntry.icon = unreferenced.path
+    try cleanupStore.save([iconEntry])
+    try mustFail("清理前重新核对图标引用") { try cleanupStore.trashUnusedIcon(candidateIcon) }
+    try Data("invalid".utf8).write(to: cleanupStore.registryBackups.appendingPathComponent("BeforeRestore-damaged.json"))
+    try mustFail("存在无法解析的快照时保留图标") { _ = try cleanupStore.unusedIcons() }
+
+    let cleanupUpdater = ManagerUpdater(base: cleanupBase)
+    func createManagerBackup(offset: TimeInterval, pending: Bool = false) throws -> URL {
+        let folder = cleanupUpdater.root.appendingPathComponent(UUID().uuidString)
+        let previous = folder.appendingPathComponent("Previous.app")
+        let contents = previous.appendingPathComponent("Contents")
+        try fm.createDirectory(at: contents, withIntermediateDirectories: true)
+        let metadata = ["CFBundleIdentifier": "local.yuan.WeChatInstances", "CFBundleShortVersionString": "1.0.0"]
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
+        let ready = folder.appendingPathComponent("ready")
+        try Data().write(to: ready)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: offset)], ofItemAtPath: ready.path)
+        if pending { try Data().write(to: folder.appendingPathComponent("ticket.json")) }
+        return previous
+    }
+    let oldestManager = try createManagerBackup(offset: 100)
+    let referencedManager = try createManagerBackup(offset: 200)
+    _ = try createManagerBackup(offset: 300)
+    _ = try createManagerBackup(offset: 400, pending: true)
+    cleanupUpdater.saveOutcome(status: "成功", from: "1.0", to: "1.1", detail: referencedManager.path)
+    try check(try cleanupUpdater.removableManagerBackups().map { $0.url.path } == [oldestManager.path], "保留最近、升级结果引用及未完成的管理器备份")
+    let approvalBase = base.appendingPathComponent("MaintenanceApprovalTests")
+    try fm.createDirectory(at: approvalBase, withIntermediateDirectories: true)
+    let approvalSource = approvalBase.appendingPathComponent("WeChat.app")
+    try fm.copyItem(at: fixture, to: approvalSource)
+    _ = try requireCommand("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", approvalSource.path])
+    let approvalStore = try Store(base: approvalBase, source: approvalSource)
+    let previewEntry = try approvalStore.install(name: "维护预览", existing: nil, icon: nil, progress: { _ in }, fixture: true)
+    let approved = try MaintenanceApproval(store: approvalStore, source: approvalSource, entry: previewEntry)
+    let previousSource = approvalBase.appendingPathComponent("PreviousSource.app")
+    try fm.moveItem(at: approvalSource, to: previousSource)
+    try fm.copyItem(at: previousSource, to: approvalSource)
+    try mustFail("目标应用即使版本和签名相同，替换后仍需重新预览") {
+        _ = try approvalStore.install(name: previewEntry.name, existing: previewEntry, icon: nil, progress: { _ in }, fixture: true, approval: approved)
+    }
+    try check(try approvalStore.listBackups(for: previewEntry).isEmpty, "过期预览阻止应用替换及备份变更")
+    let refreshed = try MaintenanceApproval(store: approvalStore, source: approvalSource, entry: previewEntry)
+    let rebuilt = try approvalStore.install(name: previewEntry.name, existing: previewEntry, icon: nil, progress: { _ in }, fixture: true, approval: refreshed)
+    try check(try approvalStore.listBackups(for: rebuilt).count == 1, "重新预览确认后可以正常更新")
+    let restoreChoice = try approvalStore.listBackups(for: rebuilt)[0]
+    let restoreApproval = try MaintenanceApproval(store: approvalStore, source: approvalStore.backupURL(restoreChoice), entry: rebuilt)
+    var renamed = rebuilt
+    renamed.name = "登记已变化"
+    try approvalStore.save([renamed])
+    try mustFail("回退预览拒绝覆盖确认后变化的管理登记") {
+        try approvalStore.restore(restoreChoice, for: rebuilt, progress: { _ in }, approval: restoreApproval)
+    }
     print("RESULT: \(count) checks passed. Fake applications only; no real WeChat changes.")
 }
 func generateAppIcon(_ path: String) throws {
