@@ -29,18 +29,8 @@ extension Controller {
         }
     }
     @objc func recoveryClick() {
-        guard !busy else { return }
-        do {
-            let pending = try store.pendingTransactions()
-            guard !pending.isEmpty else { message("没有待恢复的中断操作", "维护事务均已结束，无需恢复。管理器不会自动覆盖未知应用。"); return }
-            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 410, height: 28))
-            for t in pending { picker.addItem(withTitle: t.entry.name + " · " + t.token.prefix(8)) }
-            let a = NSAlert(); a.messageText = "恢复中断的维护操作"
-            a.informativeText = "先退出对应分身。恢复会校验签名与事务记录：新应用已完成时补齐登记；旧应用已移走时恢复有效备份。\n遇到文件不一致时会停止，不覆盖未知应用。聊天数据不参与恢复。"
-            a.accessoryView = picker; a.addButton(withTitle: "取消"); a.addButton(withTitle: "检查并恢复")
-            guard a.runModal() == .alertSecondButtonReturn else { return }
-            let transaction = pending[picker.indexOfSelectedItem]
-            perform("恢复中断操作") { _ in try self.store.recover(transaction) }
-        } catch { message("无法读取中断记录", error.localizedDescription + "\n请保留现有文件和备份。") }
+        let report = recoveryReportWindow ?? RecoveryReportWindow(manager: self)
+        recoveryReportWindow = report
+        report.show()
     }
 }

@@ -154,6 +154,7 @@ final class Store {
                 guard existing != nil, actual == "com.tencent.xinWeChat" else { throw ManagerError("仅支持恢复被官方更新覆盖的已登记分身。") }
             }
             guard running(entry.path).isEmpty else { throw ManagerError("请先正常退出“\(entry.name)”，再修改或修复。") }
+            try requireNoPendingMaintenance(for: entry)
             let source = appearanceOnly ? URL(fileURLWithPath: entry.path) : self.source
             try approval?.validate(store: self, source: source)
             if appearanceOnly {
@@ -234,6 +235,7 @@ final class Store {
             guard entry.managed, running(entry.path).isEmpty else { throw ManagerError("请先退出分身，再移除应用。") }
             let entries = try records()
             guard entries.contains(where: { $0.id == entry.id && $0.path == entry.path }) else { throw ManagerError("此应用未纳入管理。") }
+            try requireNoPendingMaintenance(for: entry)
             if fm.fileExists(atPath: entry.path) { _ = try fm.trashItem(at: URL(fileURLWithPath: entry.path), resultingItemURL: nil) }
             // Keep identity so the user can restore this app without losing the profile.
             try save(entries)
@@ -261,12 +263,16 @@ final class FlippedStack: NSStackView { override var isFlipped: Bool { true } }
 final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let store: Store
     var window: NSWindow!
+    var localStorageWindow: LocalStorageWindow?
+    var recoveryReportWindow: RecoveryReportWindow?
     let table = NSTableView()
     let detail = FlippedStack()
     let footer = NSTextField(labelWithString: "就绪")
     let spinner = NSProgressIndicator()
     var entries: [Instance] = []
     var displayedEntries: [Instance] = []
+    var displayedProfileRows: [ProfileRowPresentation] = []
+    var displayedProfileDetail: ProfileDetailPresentation?
     let profileSearch = NSSearchField()
     let profileFilter = NSPopUpButton()
     var preferredProfileID: String?
@@ -420,10 +426,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         sourceLabel.stringValue = "官方微信  \(appVersion(store.source))"
         let updates = entries.filter { requiresUpdate(installed: URL(fileURLWithPath: $0.path), source: store.source) }.count
         reminder.stringValue = updates > 0 ? "\(updates) 个分身版本较旧\n可按需更新，不会自动执行。" : "已与本机官方微信比较版本"
-        if let pending = try? store.pendingTransactions(), !pending.isEmpty { reminder.stringValue += "\n有 \(pending.count) 项中断操作待恢复。" }
+        let journalNotice = store.maintenanceJournalNotice()
+        if let journalNotice { reminder.stringValue += "\n" + journalNotice.text }
         if let outcome = try? ManagerUpdater().lastOutcome(), outcome.status == "失败" { reminder.stringValue += "\n最近升级未完成，可查看升级结果。" }
         if let total = backupTotalBytes, total >= 5 * 1024 * 1024 * 1024 { reminder.stringValue += "\n备份占用 \(readableBytes(total))，建议检查保留情况。" }
-        reminder.textColor = updates > 0 ? .labelColor : .secondaryLabelColor
+        reminder.textColor = updates > 0 || journalNotice != nil ? .labelColor : .secondaryLabelColor
         for e in entries where healthFingerprints[e.id] != fingerprint(e) { healthResults.removeValue(forKey: e.id) }
         updateStatusMenu()
         reloadFilteredList()
@@ -450,13 +457,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         return status
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard displayedEntries.indices.contains(row) else { return nil }
-        let entry = displayedEntries[row]
+        guard displayedProfileRows.indices.contains(row) else { return nil }
+        let presentation = displayedProfileRows[row]
+        let entry = presentation.entry
         let cell = NSStackView(); cell.orientation = .horizontal; cell.spacing = 12
         let image = NSImageView(image: NSWorkspace.shared.icon(forFile: entry.path)); image.imageScaling = .scaleProportionallyUpOrDown
         image.widthAnchor.constraint(equalToConstant: 38).isActive = true; image.heightAnchor.constraint(equalToConstant: 38).isActive = true
         let texts = NSStackView(); texts.orientation = .vertical; texts.alignment = .leading; texts.spacing = 5
-        texts.addArrangedSubview(label(entry.name, weight: .medium)); texts.addArrangedSubview(label(state(entry), size: 11, secondary: true))
+        texts.addArrangedSubview(label(entry.name, weight: .medium)); texts.addArrangedSubview(label(presentation.status, size: 11, secondary: true))
         cell.addArrangedSubview(image); cell.addArrangedSubview(texts); cell.addArrangedSubview(NSView()); return cell
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -470,6 +478,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         detail.addArrangedSubview(group); group.widthAnchor.constraint(equalTo: detail.widthAnchor, constant: -60).isActive = true
     }
     func render() {
+        let presentation = currentProfileDetail()
+        guard presentation != displayedProfileDetail else { return }
+        displayedProfileDetail = presentation
         for v in detail.arrangedSubviews { detail.removeArrangedSubview(v); v.removeFromSuperview() }
         guard let entry = selected else {
             if !entries.isEmpty {
@@ -489,7 +500,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         let image = NSImageView(image: NSWorkspace.shared.icon(forFile: entry.path)); image.widthAnchor.constraint(equalToConstant: 64).isActive = true; image.heightAnchor.constraint(equalToConstant: 64).isActive = true
         header.addArrangedSubview(image)
         let titles = NSStackView(); titles.orientation = .vertical; titles.alignment = .leading; titles.spacing = 7
-        titles.addArrangedSubview(label(entry.name, size: 25, weight: .semibold)); titles.addArrangedSubview(label(state(entry), size: 13, secondary: true)); header.addArrangedSubview(titles)
+        titles.addArrangedSubview(label(entry.name, size: 25, weight: .semibold)); titles.addArrangedSubview(label(presentation.row?.status ?? "", size: 13, secondary: true)); header.addArrangedSubview(titles)
         detail.addArrangedSubview(header)
         section("账号登录", "请在微信窗口确认登录状态。管理器仅检查进程、路径与签名，不读取账号或聊天内容。")
         if entry.awaitingApp == true {
@@ -506,10 +517,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             section("应用检查 · \(displayDate(h.checked))", h.detail)
         } else { section("健康检查", "尚未检查或应用已变化。点击“检查全部”获取最新结果。") }
         let actions = NSStackView(); actions.spacing = 9
-        let start = button(store.running(entry.path).isEmpty ? "启动" : "显示窗口", symbol: "play.fill", action: #selector(startClick))
+        let start = button(presentation.running ? "显示窗口" : "启动", symbol: "play.fill", action: #selector(startClick))
         if let h = healthResults[entry.id], !h.canLaunch { start.isEnabled = false }
         actions.addArrangedSubview(start)
-        if !store.running(entry.path).isEmpty { actions.addArrangedSubview(button("正常退出", symbol: "stop", action: #selector(quitClick))) }
+        if presentation.running { actions.addArrangedSubview(button("正常退出", symbol: "stop", action: #selector(quitClick))) }
         actions.addArrangedSubview(button("在访达中显示", symbol: "folder", action: #selector(revealClick)))
         detail.addArrangedSubview(actions)
         if !entry.managed {
@@ -528,7 +539,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             }
             detail.addArrangedSubview(recovery)
         }
-        section("版本", "此分身  \(appVersion(URL(fileURLWithPath: entry.path)))     官方微信  \(appVersion(store.source))")
+        section("版本", "此分身  \(presentation.appVersion ?? "未知")     官方微信  \(presentation.officialVersion ?? "未知")")
         detail.addArrangedSubview(button(showAdvanced ? "收起高级信息" : "高级信息…", symbol: "info.circle", action: #selector(toggleAdvanced)))
         if showAdvanced {
             section("应用位置", entry.path)
@@ -538,7 +549,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         if entry.managed && showAdvanced {
             let last = NSStackView(); last.spacing = 9
             last.addArrangedSubview(button("移除应用…", symbol: "trash", action: #selector(removeClick)))
-            if !store.running(entry.path).isEmpty { last.addArrangedSubview(button("强制退出…", symbol: "xmark.octagon", action: #selector(forceQuitClick))) }
+            if presentation.running { last.addArrangedSubview(button("强制退出…", symbol: "xmark.octagon", action: #selector(forceQuitClick))) }
             detail.addArrangedSubview(last)
         }
     }
@@ -548,7 +559,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         a.addButton(withTitle: "取消"); a.addButton(withTitle: button)
         return a.runModal() == .alertSecondButtonReturn
     }
-    func perform<Output>(_ title: String, onSuccess: ((Output) -> Void)? = nil, describe: @escaping (Output) -> String = { String(describing: $0) }, work: @escaping (@escaping (String) -> Void) throws -> Output) {
+    func perform<Output>(_ title: String, onSuccess: ((Output) -> Void)? = nil, onFailure: ((Error) -> Void)? = nil, describe: @escaping (Output) -> String = { String(describing: $0) }, work: @escaping (@escaping (String) -> Void) throws -> Output) {
         guard !busy else { return }; busy = true; footer.stringValue = title; spinner.startAnimation(nil)
         taskFeedback = TaskFeedback(title: title)
         let taskToken = taskFeedback!.token
@@ -583,7 +594,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
                     self.store.record(title, status: "失败", detail: error.localizedDescription)
                     self.footer.stringValue = "操作未完成 · 可查看操作记录"
                     self.updateTaskFeedback()
-                    self.message("操作未完成", error.localizedDescription + "\n\n可在“操作记录”查看结果并复制诊断信息。")
+                    if let onFailure { onFailure(error) }
+                    else { self.message("操作未完成", error.localizedDescription + "\n\n可在“操作记录”查看结果并复制诊断信息。") }
                 }
             }
         }
@@ -842,9 +854,48 @@ func runTests() throws {
         return transaction
     }
     let untouchedTransaction = try prepareTransaction(active)
+    try check(store.maintenanceJournalNotice() == .pending(1), "有效中断记录给出待恢复数量")
     _ = try store.recover(untouchedTransaction)
     try check(try store.records().first?.name == active.name, "中断于替换前时保留旧应用与登记")
     try check(try store.pendingTransactions().isEmpty, "成功恢复后清除事务")
+    try check(store.maintenanceJournalNotice() == nil, "清除中断记录后不再提示")
+    let unreadableJournal = store.transactionsRoot.appendingPathComponent("broken.json")
+    let unreadableContents = Data("{ malformed transaction".utf8)
+    let readableJournal = try prepareTransaction(active)
+    try unreadableContents.write(to: unreadableJournal)
+    try check(store.maintenanceJournalNotice() == .unreadable, "损坏中断记录在主窗口显示恢复提示")
+    let mixedJournal = store.scanMaintenanceJournal()
+    try check(!mixedJournal.canRecover && mixedJournal.rows.contains { $0.filename == "broken.json" && $0.transaction == nil && $0.issue != nil } && mixedJournal.rows.contains { $0.transaction == readableJournal && $0.issue == nil }, "混合扫描仍显示可读记录并且禁止恢复")
+    do {
+        _ = try store.pendingTransactions()
+        throw ManagerError("TEST FAILED: 损坏记录被当成有效事务")
+    } catch {
+        try check(error.localizedDescription.contains("broken.json"), "恢复入口诊断包含损坏记录文件名")
+    }
+    let journalAppInfo = URL(fileURLWithPath: active.path).appendingPathComponent("Contents/Info.plist")
+    let beforeBlockedRecovery = try Data(contentsOf: journalAppInfo)
+    try mustFail("确认后扫描到损坏记录会拒绝恢复可读事务") { _ = try store.recover(readableJournal) }
+    try mustFail("存在损坏记录时拒绝移除分身") { try store.remove(active) }
+    try check(try Data(contentsOf: journalAppInfo) == beforeBlockedRecovery && fm.fileExists(atPath: readableJournal.stage), "损坏记录拦截后应用与临时副本均保留")
+    try check(try Data(contentsOf: unreadableJournal) == unreadableContents, "扫描损坏中断记录时保留原文件")
+    try fm.removeItem(at: unreadableJournal)
+    var conflictingJournal = readableJournal
+    conflictingJournal.token = UUID().uuidString
+    conflictingJournal.entry.id = "local.yuan.conflicting-transaction"
+    conflictingJournal.previous = nil
+    let conflictURL = try store.transactionURL(conflictingJournal.token)
+    try JSONEncoder().encode(conflictingJournal).write(to: conflictURL, options: .atomic)
+    let conflictedReport = store.scanMaintenanceJournal()
+    try check(!conflictedReport.canRecover && conflictedReport.rows.count == 2 && conflictedReport.rows.allSatisfy { $0.issue?.contains("重叠路径") == true }, "两个可读记录影响重叠路径时逐条标注冲突")
+    try mustFail("冲突记录阻止任何一个相关事务恢复") { _ = try store.recover(readableJournal) }
+    try fm.removeItem(at: conflictURL)
+    try store.requireNoPendingMaintenance(for: imported)
+    try mustFail("可读中断记录仅阻止相关分身维护") { try store.requireNoPendingMaintenance(for: active) }
+    _ = try store.recover(readableJournal)
+    let journalAlias = store.transactionsRoot.appendingPathComponent("linked.json")
+    try fm.createSymbolicLink(atPath: journalAlias.path, withDestinationPath: sentinel.path)
+    try check(store.maintenanceJournalNotice() == .unreadable, "中断记录扫描拒绝符号链接")
+    try fm.removeItem(at: journalAlias)
     let movedTransaction = try prepareTransaction(active)
     func archiveForTransaction(_ transaction: Transaction) throws {
         let folder = store.backupsRoot.appendingPathComponent(transaction.token)
@@ -1065,6 +1116,8 @@ func runTests() throws {
     try cleanupStore.save([iconEntry])
     try cleanupStore.save([])
     try check(try cleanupStore.unusedIcons().map { $0.url.path } == [unreferenced.path], "图标清理保留历史快照引用")
+    let iconInventory = try cleanupStore.iconInventory()
+    try check(iconInventory.contains { $0.item.url.path == referenced.path && $0.protectionReason == "管理配置快照仍在使用" && ($0.allocatedBytes ?? 0) > 0 }, "图标盘点显示快照保护原因和占用")
     let candidateIcon = try cleanupStore.unusedIcons()[0]
     iconEntry.icon = unreferenced.path
     try cleanupStore.save([iconEntry])
@@ -1088,10 +1141,17 @@ func runTests() throws {
     }
     let oldestManager = try createManagerBackup(offset: 100)
     let referencedManager = try createManagerBackup(offset: 200)
-    _ = try createManagerBackup(offset: 300)
-    _ = try createManagerBackup(offset: 400, pending: true)
+    let latestManager = try createManagerBackup(offset: 300)
+    let pendingManager = try createManagerBackup(offset: 400, pending: true)
     cleanupUpdater.saveOutcome(status: "成功", from: "1.0", to: "1.1", detail: referencedManager.path)
     try check(try cleanupUpdater.removableManagerBackups().map { $0.url.path } == [oldestManager.path], "保留最近、升级结果引用及未完成的管理器备份")
+    let managerInventory = try cleanupUpdater.managerBackupInventory()
+    let managerReasons = Dictionary(uniqueKeysWithValues: managerInventory.map { ($0.item.url.path, $0.protectionReason) })
+    try check(managerInventory.count == 4 && managerInventory.allSatisfy { ($0.allocatedBytes ?? 0) > 0 }, "管理器旧版盘点包含受保护项目和实际占用")
+    try check(managerReasons[latestManager.path] == .some("最近一次已完成升级的备份") && managerReasons[referencedManager.path] == .some("最近的升级记录仍引用此备份") && managerReasons[pendingManager.path] == .some("升级尚未确认完成"), "管理器旧版盘点逐项说明保留原因")
+    let oldestCandidate = try cleanupUpdater.removableManagerBackups()[0]
+    cleanupUpdater.saveOutcome(status: "成功", from: "1.0", to: "1.1", detail: oldestManager.path)
+    try mustFail("清理前重新核对管理器保留原因") { try cleanupUpdater.trashManagerBackup(oldestCandidate) }
     let approvalBase = base.appendingPathComponent("MaintenanceApprovalTests")
     try fm.createDirectory(at: approvalBase, withIntermediateDirectories: true)
     let approvalSource = approvalBase.appendingPathComponent("WeChat.app")
@@ -1118,6 +1178,12 @@ func runTests() throws {
     try mustFail("回退预览拒绝覆盖确认后变化的管理登记") {
         try approvalStore.restore(restoreChoice, for: rebuilt, progress: { _ in }, approval: restoreApproval)
     }
+    let idleRow = ProfileRowPresentation(entry: listA, status: "应用可启动", bundleIdentity: 1)
+    let runningRow = ProfileRowPresentation(entry: listA, status: "进程运行", bundleIdentity: 1)
+    let otherRow = ProfileRowPresentation(entry: listB, status: "应用可启动", bundleIdentity: 2)
+    try check(changedProfileRows(from: [idleRow, otherRow], to: [idleRow, otherRow])?.isEmpty == true, "周期检查无变化时不重载列表")
+    try check(changedProfileRows(from: [idleRow, otherRow], to: [runningRow, otherRow]) == IndexSet(integer: 0), "进程状态变化只更新受影响行")
+    try check(changedProfileRows(from: [idleRow, otherRow], to: [otherRow, idleRow]) == nil, "分身顺序变化时重新同步列表结构")
     print("RESULT: \(count) checks passed. Fake applications only; no real WeChat changes.")
 }
 func generateAppIcon(_ path: String) throws {

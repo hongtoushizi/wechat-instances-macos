@@ -120,6 +120,7 @@ extension Store {
     }
     // A backup record is durable before replacement. Registry-save failures restore the original.
     func commit(stage: URL, entry: Instance, entries: [Instance], testFailCommit: Bool = false) throws {
+        try requireNoPendingMaintenance(for: entry)
         let destination = URL(fileURLWithPath: entry.path)
         let token = UUID().uuidString
         let folder = backupsRoot.appendingPathComponent(token)
@@ -163,6 +164,7 @@ extension Store {
             guard entry.managed, (try records()).contains(where: { $0.id == entry.id && $0.path == entry.path }),
                   backup.entry.id == entry.id, backup.entry.path == entry.path else { throw ManagerError("备份与登记的分身不匹配。") }
             guard running(entry.path).isEmpty else { throw ManagerError("请先正常退出“\(entry.name)”再回退。") }
+            try requireNoPendingMaintenance(for: entry)
             let app = try backupURL(backup)
             try approval?.validate(store: self, source: app)
             progress("检查所选备份")

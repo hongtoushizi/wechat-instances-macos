@@ -20,6 +20,32 @@ func visibleProfileSelection(_ entries: [Instance], preferred: String?, current:
     if let current = current, entries.contains(where: { $0.id == current }) { return current }
     return entries.first?.id
 }
+struct ProfileRowPresentation: Equatable {
+    let entry: Instance
+    let status: String
+    let bundleIdentity: NSNumber?
+}
+
+struct ProfileDetailPresentation: Equatable {
+    let row: ProfileRowPresentation?
+    let hasEntries: Bool
+    let busy: Bool
+    let advanced: Bool
+    let running: Bool
+    let checked: Date?
+    let healthDetail: String?
+    let healthCode: String?
+    let canLaunch: Bool?
+    let appVersion: String?
+    let officialVersion: String?
+}
+
+/// A nil result signals that rows were inserted, removed or reordered.
+func changedProfileRows(from old: [ProfileRowPresentation], to new: [ProfileRowPresentation]) -> IndexSet? {
+    guard old.map({ $0.entry.id }) == new.map({ $0.entry.id }) else { return nil }
+    return IndexSet(new.indices.filter { old[$0] != new[$0] })
+}
+
 extension Controller {
     func rememberProfileSelection(_ id: String?) {
         guard let id = id else { return }
@@ -29,17 +55,50 @@ extension Controller {
 
     func reloadFilteredList() {
         let filter = ProfileListFilter(rawValue: profileFilter.indexOfSelectedItem) ?? .all
-        displayedEntries = filterProfiles(entries, query: profileSearch.stringValue, filter: filter, running: { !self.store.running($0.path).isEmpty }, attention: { entry in
+        let visible = filterProfiles(entries, query: profileSearch.stringValue, filter: filter, running: { !self.store.running($0.path).isEmpty }, attention: { entry in
             !entry.managed || entry.awaitingApp == true || !self.store.fm.fileExists(atPath: entry.path) || self.healthResults[entry.id]?.code != "healthy" || requiresUpdate(installed: URL(fileURLWithPath: entry.path), source: self.store.source)
         })
-        selectedID = visibleProfileSelection(displayedEntries, preferred: preferredProfileID, current: selectedID)
+        let rows = visible.map { profileRow(for: $0) }
+        let changedRows = changedProfileRows(from: displayedProfileRows, to: rows)
+        displayedProfileRows = rows
+        displayedEntries = visible
+        selectedID = visibleProfileSelection(visible, preferred: preferredProfileID, current: selectedID)
         reloadingProfileList = true
         defer { reloadingProfileList = false }
-        table.reloadData()
-        if let index = displayedEntries.firstIndex(where: { $0.id == selectedID }) { table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false) }
-        else { table.deselectAll(nil) }
+        if let changedRows {
+            if !changedRows.isEmpty {
+                table.reloadData(forRowIndexes: changedRows, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+            }
+        } else {
+            table.reloadData()
+        }
+        let desired = visible.firstIndex(where: { $0.id == selectedID })
+        if let desired, table.selectedRowIndexes != IndexSet(integer: desired) {
+            table.selectRowIndexes(IndexSet(integer: desired), byExtendingSelection: false)
+        } else if desired == nil, table.selectedRow != -1 {
+            table.deselectAll(nil)
+        }
         render()
     }
+    func profileRow(for entry: Instance) -> ProfileRowPresentation {
+        let attributes = try? store.fm.attributesOfItem(atPath: entry.path)
+        return ProfileRowPresentation(entry: entry, status: state(entry), bundleIdentity: attributes?[.systemFileNumber] as? NSNumber)
+    }
+
+    func currentProfileDetail() -> ProfileDetailPresentation {
+        let entry = selected
+        let health = entry.flatMap { healthResults[$0.id] }
+        return ProfileDetailPresentation(
+            row: entry.map { profileRow(for: $0) },
+            hasEntries: !entries.isEmpty, busy: busy, advanced: showAdvanced,
+            running: entry.map { !store.running($0.path).isEmpty } ?? false,
+            checked: health?.checked, healthDetail: health?.detail, healthCode: health?.code,
+            canLaunch: health?.canLaunch,
+            appVersion: entry.map { appVersion(URL(fileURLWithPath: $0.path)) },
+            officialVersion: entry.map { _ in appVersion(store.source) }
+        )
+    }
+
     @objc func listFilterChanged() { reloadFilteredList() }
     @objc func clearListFilters() {
         profileSearch.stringValue = ""; profileFilter.selectItem(at: 0); reloadFilteredList()

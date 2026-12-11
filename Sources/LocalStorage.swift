@@ -7,6 +7,13 @@ struct StorageItem: Equatable {
     let title: String
     let bytes: Int64
     let modified: Date
+    let fileIdentity: NSNumber?
+}
+
+struct StorageInventoryItem {
+    let item: StorageItem
+    let allocatedBytes: Int64?
+    let protectionReason: String?
 }
 
 private extension URL {
@@ -15,10 +22,18 @@ private extension URL {
 
 extension Store {
     // Unreadable references must block cleanup, including snapshots omitted from the restore picker.
-    func unusedIcons() throws -> [StorageItem] {
-        var references = try records().compactMap(\.icon)
-        let transactions = try pendingTransactions()
-        references += transactions.flatMap { [$0.entry.icon, $0.previous?.icon].compactMap { $0 } }
+    func iconInventory() throws -> [StorageInventoryItem] {
+        var references: [String: String] = [:]
+        func protect(_ path: String?, because reason: String) {
+            guard let path else { return }
+            let key = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            if references[key] == nil { references[key] = reason }
+        }
+        for instance in try records() { protect(instance.icon, because: "当前分身配置仍在使用") }
+        for transaction in try pendingTransactions() {
+            protect(transaction.entry.icon, because: "未完成的维护事务仍在使用")
+            protect(transaction.previous?.icon, because: "未完成的维护事务仍在使用")
+        }
 
         func children(_ root: URL, extension suffix: String? = nil) throws -> [URL] {
             guard root.isDirectPath else { throw ManagerError("缓存索引路径异常。") }
@@ -30,23 +45,29 @@ extension Store {
 
         for url in try children(registryBackups, extension: "json") {
             guard url.isDirectPath else { throw ManagerError("配置快照路径异常。") }
-            references += try decodeRegistry(Data(contentsOf: url)).compactMap(\.icon)
+            for instance in try decodeRegistry(Data(contentsOf: url)) {
+                protect(instance.icon, because: "管理配置快照仍在使用")
+            }
         }
         for folder in try children(backupsRoot) where UUID(uuidString: folder.lastPathComponent) != nil {
             let url = folder.appendingPathComponent("record.json")
             guard url.isDirectPath else { throw ManagerError("应用备份记录路径异常。") }
             let backup = try JSONDecoder().decode(Backup.self, from: Data(contentsOf: url))
             guard backup.token == folder.lastPathComponent else { throw ManagerError("应用备份记录不一致。") }
-            if let icon = backup.entry.icon { references.append(icon) }
+            protect(backup.entry.icon, because: "分身应用备份仍在使用")
         }
-        let referenced = Set(references.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
-        return try children(support.appendingPathComponent("Icons"), extension: "icns").compactMap { url in
-            guard url.isDirectPath, UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
-                  !referenced.contains(url.path) else { return nil }
-            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey])
+        return try children(support.appendingPathComponent("Icons"), extension: "icns").compactMap { url -> StorageInventoryItem? in
+            guard url.isDirectPath, UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil else { return nil }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .totalFileAllocatedSizeKey, .contentModificationDateKey])
             guard values.isRegularFile == true, let date = values.contentModificationDate else { return nil }
-            return StorageItem(url: url, title: "未引用的图标 · " + url.lastPathComponent, bytes: Int64(values.fileSize ?? 0), modified: date)
-        }.sorted { $0.modified > $1.modified }
+            let identity = try fm.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber
+            let item = StorageItem(url: url, title: "图标 · " + url.lastPathComponent, bytes: Int64(values.fileSize ?? 0), modified: date, fileIdentity: identity)
+            return StorageInventoryItem(item: item, allocatedBytes: values.totalFileAllocatedSize.map(Int64.init), protectionReason: references[url.path])
+        }.sorted { $0.item.modified > $1.item.modified }
+    }
+
+    func unusedIcons() throws -> [StorageItem] {
+        try iconInventory().filter { $0.protectionReason == nil }.map(\.item)
     }
 
     func trashUnusedIcon(_ item: StorageItem) throws {
@@ -58,32 +79,59 @@ extension Store {
 }
 
 extension ManagerUpdater {
+    func managerBackupInventory() throws -> [StorageInventoryItem] {
+        try managerBackupInventory(measureCapacity: true)
+    }
+
     func removableManagerBackups() throws -> [StorageItem] {
+        try managerBackupInventory(measureCapacity: false).filter { $0.protectionReason == nil }.map(\.item)
+    }
+
+    private func managerBackupInventory(measureCapacity: Bool) throws -> [StorageInventoryItem] {
         guard root.isDirectPath else { throw ManagerError("管理器备份路径异常。") }
         guard fm.fileExists(atPath: root.path) else { return [] }
         let outcome = try lastOutcome()
-        var completed: [StorageItem] = []
+        let runningPaths = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL.path })
+        var items: [(item: StorageItem, complete: Bool)] = []
         for folder in try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).map(\.standardizedFileURL) {
             guard folder.isDirectPath, UUID(uuidString: folder.lastPathComponent) != nil,
                   try folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { continue }
             let names = try fm.contentsOfDirectory(atPath: folder.path)
-            guard !names.contains("ticket.json"), names.contains("ready"), names.contains("Previous.app") else { continue }
+            guard names.contains("Previous.app") else { continue }
             let previous = folder.appendingPathComponent("Previous.app")
             let ready = folder.appendingPathComponent("ready")
-            guard previous.isDirectPath, ready.isDirectPath,
-                  plist(previous)["CFBundleIdentifier"] as? String == "local.yuan.WeChatInstances",
-                  let date = try ready.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { continue }
-            completed.append(StorageItem(url: previous, title: "管理器 " + appVersion(previous), bytes: 0, modified: date))
+            guard previous.isDirectPath, plist(previous)["CFBundleIdentifier"] as? String == "local.yuan.WeChatInstances" else { continue }
+            let attributes = try fm.attributesOfItem(atPath: previous.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else { continue }
+            let readyDate: Date?
+            if names.contains("ready"), ready.isDirectPath {
+                let marker = try ready.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey])
+                readyDate = marker.isRegularFile == true ? marker.contentModificationDate : nil
+            } else {
+                readyDate = nil
+            }
+            let complete = !names.contains("ticket.json") && readyDate != nil
+            let date = readyDate ?? (attributes[.modificationDate] as? Date ?? .distantPast)
+            let item = StorageItem(url: previous, title: "管理器 " + appVersion(previous), bytes: 0, modified: date, fileIdentity: attributes[.systemFileNumber] as? NSNumber)
+            items.append((item, complete))
         }
-        completed.sort { $0.modified == $1.modified ? $0.url.path < $1.url.path : $0.modified > $1.modified }
-        return completed.dropFirst().filter { item in
+        items.sort { $0.item.modified == $1.item.modified ? $0.item.url.path < $1.item.url.path : $0.item.modified > $1.item.modified }
+        let latestComplete = items.first { $0.complete }?.item.url
+        return items.map { item, complete in
             let token = item.url.deletingLastPathComponent().lastPathComponent
-            return !(outcome?.detail.contains(token) ?? false) &&
-                !NSWorkspace.shared.runningApplications.contains { $0.bundleURL?.standardizedFileURL.path == item.url.path }
+            let protection: String?
+            if !complete { protection = "升级尚未确认完成" }
+            else if item.url == latestComplete { protection = "最近一次已完成升级的备份" }
+            else if outcome?.detail.contains(token) == true { protection = "最近的升级记录仍引用此备份" }
+            else if runningPaths.contains(item.url.path) { protection = "此备份正在运行" }
+            else { protection = nil }
+            let allocated = measureCapacity ? try? allocatedDiskBytes(item.url) : nil
+            return StorageInventoryItem(item: item, allocatedBytes: allocated, protectionReason: protection)
         }
     }
 
     func trashManagerBackup(_ item: StorageItem) throws {
+        guard root.isDirectPath else { throw ManagerError("管理器备份路径异常。") }
         let lock = open(root.appendingPathComponent("update.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
         guard lock >= 0 else { throw ManagerError("无法打开管理器升级锁。") }
         defer { close(lock) }
@@ -94,44 +142,6 @@ extension ManagerUpdater {
 }
 
 extension Controller {
-    @objc func localStorageClick() {
-        guard !busy else { return }
-        let updater = ManagerUpdater()
-        var warnings: [String] = []
-        var choices: [(StorageItem, Bool)] = []
-        do { choices += try updater.removableManagerBackups().map { ($0, false) } }
-        catch { warnings.append("无法核对管理器旧版：" + error.localizedDescription) }
-        do { choices += try store.withLock { try store.unusedIcons() }.map { ($0, true) } }
-        catch { warnings.append("无法确认图标引用，本次保留图标：" + error.localizedDescription) }
-        let hint = (["保留最近一份管理器旧版及升级记录引用的备份。仅列出可移到废纸篓的项目。"] + warnings).joined(separator: "\n\n")
-        let alert = NSAlert()
-        alert.messageText = choices.isEmpty ? "没有可清理的管理器旧版或图标" : "管理器旧版与图标缓存"
-        alert.informativeText = hint
-        alert.addButton(withTitle: "关闭")
-        if !choices.isEmpty {
-            alert.addButton(withTitle: "移除所选…")
-            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 470, height: 30))
-            for (item, isIcon) in choices {
-                picker.addItem(withTitle: item.title + (isIcon ? " · " + readableBytes(item.bytes) : " · " + displayDate(item.modified)))
-            }
-            alert.accessoryView = picker
-            alert.addButton(withTitle: "打开管理器备份文件夹")
-            let response = alert.runModal()
-            if response == .alertThirdButtonReturn { managerBackupsClick(); return }
-            guard response == .alertSecondButtonReturn else { return }
-            let (item, isIcon) = choices[picker.indexOfSelectedItem]
-            guard confirm("移到废纸篓？", item.title, button: "移到废纸篓") else { return }
-            perform("清理管理器存储") { _ in
-                if isIcon { try self.store.trashUnusedIcon(item) }
-                else { try updater.trashManagerBackup(item) }
-                return "已移到废纸篓 · " + item.title
-            }
-        } else {
-            alert.addButton(withTitle: "打开管理器备份文件夹")
-            if alert.runModal() == .alertSecondButtonReturn { managerBackupsClick() }
-        }
-    }
-
     @objc func firstUseGuideClick() {
         guard !busy else { return }
         message("使用引导", """
